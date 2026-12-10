@@ -1,0 +1,13 @@
+services:
+  bot:
+    build: .
+    container_name: wa-reseller-bot
+    restart: unless-stopped
+    ports:
+      - "${SETUP_PORT:-8080}:8080"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/app/data
+      - ./assets:/app/assets

@@ -1,0 +1,28 @@
+# Binaries
+*.exe
+*.dll
+*.so
+*.dylib
+/aeris-bot
+/bot
+
+# Environment variables (kecuali .env.example)
+.env
+
+# Runtime SQLite databases & WAL files (kecuali .gitkeep)
+data/*
+!data/.gitkeep
+*.db
+*.db-wal
+*.db-shm
+
+# Assets (kecuali .gitkeep & README.md)
+assets/*.jpg
+assets/*.jpeg
+assets/*.png
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
