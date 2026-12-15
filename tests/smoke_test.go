@@ -1,6 +1,7 @@
 package tests
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"fmt"
@@ -20,16 +21,20 @@ import (
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
 	"go.mau.fi/whatsmeow/types/events"
+	"github.com/xuri/excelize/v2"
 	"google.golang.org/protobuf/proto"
 )
 
 // --- Smoke Test Mocks ---
 
 type sentRecord struct {
-	Kind      string // "text" | "image" | "self"
+	Kind      string // "text" | "image" | "self" | "document"
 	To        types.JID
 	Text      string
 	ImagePath string
+	FileName  string
+	MimeType  string
+	DocData   []byte
 	MessageID types.MessageID
 }
 
@@ -95,6 +100,28 @@ func (m *mockWhatsApp) SendSelfText(ctx context.Context, text string) error {
 	id := m.nextMessageID(ctx, m.ownJID)
 	m.sent = append(m.sent, sentRecord{Kind: "self", To: m.ownJID, Text: text, MessageID: id})
 	return nil
+}
+
+func (m *mockWhatsApp) SendDocument(ctx context.Context, to types.JID, fileName string, data []byte, mimeType, caption string) (types.MessageID, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id := m.nextMessageID(ctx, to)
+	cp := append([]byte(nil), data...)
+	m.sent = append(m.sent, sentRecord{
+		Kind:      "document",
+		To:        to.ToNonAD(),
+		Text:      caption,
+		FileName:  fileName,
+		MimeType:  mimeType,
+		DocData:   cp,
+		MessageID: id,
+	})
+	return id, nil
+}
+
+func (m *mockWhatsApp) SendSelfDocument(ctx context.Context, fileName string, data []byte, mimeType, caption string) error {
+	_, err := m.SendDocument(ctx, m.ownJID, fileName, data, mimeType, caption)
+	return err
 }
 
 func (m *mockWhatsApp) DownloadImage(_ context.Context, _ *waE2E.ImageMessage) ([]byte, string, error) {
@@ -1371,6 +1398,68 @@ func TestSmokeAllFeatures(t *testing.T) {
 		disabled := whatsapp.NewSendPacer(0)
 		if disabled.ReadPause() != 0 || disabled.TypingDuration(50, true) != 0 {
 			t.Fatalf("expected disabled pacer to return zero delays")
+		}
+	})
+
+	t.Run("13_MultiPeriodRecapXLSXLeaderboardAndScheduler", func(t *testing.T) {
+		h := newSmokeHarness(t, 50*time.Millisecond)
+		h.cfg.StoreName = "Toko Nusantara"
+
+		now := time.Now()
+		insert := func(code, jid, phone, app string, sell, cost int64, status string, ts time.Time) {
+			t.Helper()
+			_, err := h.db.ExecContext(h.ctx, `
+				INSERT INTO orders (
+					order_code, customer_jid, app_name, customer_phone, duration, account_type,
+					sell_price, cost_price, status, created_at, updated_at
+				) VALUES (?, ?, ?, ?, '1 Bulan', 'Member', ?, ?, ?, ?, ?)
+			`, code, jid, app, phone, sell, cost, status,
+				ts.UTC().Format("2006-01-02 15:04:05"),
+				ts.UTC().Format("2006-01-02 15:04:05"))
+			if err != nil {
+				t.Fatalf("insert order %s: %v", code, err)
+			}
+		}
+
+		// Cust A: 2 completed orders @ 15k (freq #1), Cust B: 1 completed order @ 90k (spend #1), plus 1 cancelled.
+		insert("SMK-R1", "6281110001@s.whatsapp.net", "081110001", "Canva Prem", 15000, 6000, database.StatusCompleted, now)
+		insert("SMK-R2", "6281110001@s.whatsapp.net", "081110001", "Canva Prem", 15000, 6000, database.StatusCompleted, now)
+		insert("SMK-R3", "6282220002@s.whatsapp.net", "082220002", "Netflix", 90000, 50000, database.StatusCompleted, now)
+		insert("SMK-R4", "6283330003@s.whatsapp.net", "083330003", "Vidio", 40000, 20000, database.StatusCancelled, now)
+
+		// 1. Trigger /rekap mingguan and verify .xlsx document + 3 tabs + dual leaderboard caption.
+		before := h.wa.count()
+		h.router.HandleEvent(makeTextMsg("REC-WEEK", h.ownLID, h.ownLID, true, false, "/rekap mingguan"))
+		waitUntil(t, 2*time.Second, "/rekap mingguan doc", func() bool {
+			return len(h.wa.sentSince(before)) == 1
+		})
+		rec := h.wa.sentSince(before)[0]
+		if rec.Kind != "document" || !strings.HasSuffix(rec.FileName, ".xlsx") || len(rec.DocData) == 0 {
+			t.Fatalf("expected .xlsx document from /rekap mingguan, got kind=%s file=%q bytes=%d", rec.Kind, rec.FileName, len(rec.DocData))
+		}
+		if !strings.Contains(rec.Text, "TOKO NUSANTARA") || !strings.Contains(rec.Text, "Rp 120.000") || !strings.Contains(rec.Text, "081110001") || !strings.Contains(rec.Text, "082220002") {
+			t.Fatalf("unexpected /rekap mingguan caption:\n%s", rec.Text)
+		}
+
+		xf, err := excelize.OpenReader(bytes.NewReader(rec.DocData))
+		if err != nil {
+			t.Fatalf("open generated xlsx: %v", err)
+		}
+		sheets := xf.GetSheetList()
+		_ = xf.Close()
+		if len(sheets) != 3 || sheets[0] != "Ringkasan" || sheets[1] != "Detail Transaksi" || sheets[2] != "Leaderboard" {
+			t.Fatalf("unexpected xlsx sheets: %v", sheets)
+		}
+
+		// 2. Trigger /rekap bulanan and ensure it also produces a valid .xlsx document.
+		beforeMonth := h.wa.count()
+		h.router.HandleEvent(makeTextMsg("REC-MONTH", h.ownLID, h.ownLID, true, false, "/rekap bulanan"))
+		waitUntil(t, 2*time.Second, "/rekap bulanan doc", func() bool {
+			return len(h.wa.sentSince(beforeMonth)) == 1
+		})
+		monthRec := h.wa.sentSince(beforeMonth)[0]
+		if monthRec.Kind != "document" || !strings.Contains(monthRec.FileName, "Rekap-Bulanan-") {
+			t.Fatalf("unexpected /rekap bulanan doc: kind=%s file=%q", monthRec.Kind, monthRec.FileName)
 		}
 	})
 }

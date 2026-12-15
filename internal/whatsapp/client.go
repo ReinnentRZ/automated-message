@@ -278,6 +278,54 @@ func (c *Client) SendSelfText(ctx context.Context, text string) error {
 	return nil
 }
 
+// SendDocument uploads an in-memory document (e.g., .xlsx report) and sends it with a caption.
+func (c *Client) SendDocument(ctx context.Context, to types.JID, fileName string, data []byte, mimeType, caption string) (types.MessageID, error) {
+	if len(data) == 0 {
+		return "", fmt.Errorf("document %q is empty", fileName)
+	}
+	if strings.TrimSpace(mimeType) == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	uploaded, err := c.raw.Upload(ctx, data, whatsmeow.MediaDocument)
+	if err != nil {
+		return "", fmt.Errorf("upload document %q: %w", fileName, err)
+	}
+
+	docMsg := &waE2E.DocumentMessage{
+		Caption:       proto.String(caption),
+		Mimetype:      proto.String(mimeType),
+		Title:         proto.String(fileName),
+		FileName:      proto.String(fileName),
+		URL:           proto.String(uploaded.URL),
+		DirectPath:    proto.String(uploaded.DirectPath),
+		MediaKey:      uploaded.MediaKey,
+		FileEncSHA256: uploaded.FileEncSHA256,
+		FileSHA256:    uploaded.FileSHA256,
+		FileLength:    proto.Uint64(uint64(len(data))),
+	}
+
+	if err := c.pacer.WaitGlobalSlot(ctx); err != nil {
+		return "", fmt.Errorf("global pacing for document %q: %w", fileName, err)
+	}
+
+	id, err := c.sendMessageWithPreRegister(ctx, to, &waE2E.Message{DocumentMessage: docMsg})
+	if err != nil {
+		return "", fmt.Errorf("send document %q to %s: %w", fileName, to.String(), err)
+	}
+	return id, nil
+}
+
+// SendSelfDocument sends a document (such as a scheduled .xlsx sales report) to the owner's Self-Chat.
+func (c *Client) SendSelfDocument(ctx context.Context, fileName string, data []byte, mimeType, caption string) error {
+	ownJID, ok := c.OwnJID()
+	if !ok {
+		return fmt.Errorf("whatsapp client not logged in")
+	}
+	_, err := c.SendDocument(ctx, ownJID, fileName, data, mimeType, caption)
+	return err
+}
+
 // DownloadImage downloads and decrypts an incoming WhatsApp ImageMessage.
 func (c *Client) DownloadImage(ctx context.Context, img *waE2E.ImageMessage) ([]byte, string, error) {
 	if img == nil {

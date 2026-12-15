@@ -185,6 +185,12 @@ CREATE TABLE IF NOT EXISTS payment_receipt_hashes (
 	order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
 	created_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
+
+CREATE TABLE IF NOT EXISTS bot_settings (
+	key TEXT PRIMARY KEY,
+	value TEXT NOT NULL,
+	updated_at DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		return fmt.Errorf("run database migrations: %w", err)

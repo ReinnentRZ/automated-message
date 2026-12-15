@@ -58,6 +58,7 @@ VALIDATING_FORM
 - **Filter Event Sistem & Konten Kosong**: Pesan tanpa konten teks/media nyata (`ProtocolMessage`, `SenderKeyDistributionMessage`, `ReactionMessage`, atau payload kosong) otomatis diabaikan sebelum evaluasi `IsFromMe`.
 - **Silent Listening**: Jika pemilik masuk ke DM admin supplier untuk transfer modal manual, status order otomatis berpindah ke `AWAITING_DELIVERY` dan bot tetap mendengarkan secara senyap hingga akun dikirimkan supplier untuk diteruskan ke pelanggan.
 - **Filter History Sync & Note to Self (`@lid`)**: Pesan lama hasil History Sync WhatsApp (>30 detik sebelum bot startup) serta obrolan pribadi ke Note to Self (`@lid`) diabaikan dari mekanisme Auto-Pause, sementara perintah admin (`/...`) tetap diproses.
+- **Laporan Penjualan Terjadwal `.xlsx` (00:00) & Leaderboard Pelanggan**: `RecapWorker` otomatis mengirim laporan Excel 3-tab (`Ringkasan`, `Detail Transaksi`, dan `Leaderboard` ganda: *Top 10 Paling Sering Order* & *Top 10 Nominal Belanja Tertinggi*) ke Self-Chat setiap pukul `00:00` untuk rekap harian (kemarin), mingguan (Senin `00:00`), dan bulanan (tanggal 1 `00:00`). Mendukung *catch-up* otomatis jika bot sempat mati, anti-duplikat berbasis `bot_settings`, serta tidak mengirim apa pun jika periode tersebut memiliki `0` transaksi.
 - **Simulasi Mengetik Dinamis, Jitter & Global Pacing (Anti-Ban)**: Sebelum membalas, bot menunggu jeda baca acak (`1.0s–2.5s`), mengirim `ChatPresenceComposing` secara proporsional terhadap panjang teks (`2.5s–9.0s` dengan jitter `±30%`, ditambah `2.0s–3.5s` untuk media/gambar), menjaga jarak pesan beruntun per chat (`2.0s–4.0s`), serta mengantrekan seluruh pengiriman keluar lewat *global pacing* (`500ms–1200ms`). Laporan internal ke Self-Chat (`SendSelfText`) tetap cepat tanpa jeda typing sambil menghormati pacing global. Set `TYPING_DELAY_SECONDS=0` untuk menonaktifkan jeda typing.
 
 ### 7. Keamanan & Anti-Fraud (`Security Hardening`)
@@ -201,7 +202,7 @@ Kirim perintah berikut ke chat nomor Anda sendiri (**Note to Self** / **Self-Cha
 | `/importkatalog` | Mengimpor massal daftar produk via dokumen CSV (`Nama,Durasi,Tipe,HargaJual,HargaModal`). | Kirim file `.csv` dengan caption `/importkatalog` |
 | `/listgrup` | Menampilkan daftar seluruh grup WhatsApp yang diikuti bot beserta `GroupJID`-nya. | `/listgrup` |
 | `/tambahgrup` | Mendaftarkan atau memperbarui grup supplier ke tabel `supplier_groups`. | `/tambahgrup 120363000000@g.us \| Supplier Utama \| 1` |
-| `/rekap` | Menampilkan ringkasan total pesanan hari ini, jumlah `COMPLETED`, omzet, modal, dan estimasi profit. | `/rekap` |
+| `/rekap` | Mengirim ringkasan teks + Top 3 leaderboard + file Excel `.xlsx` 3-tab (`Ringkasan`, `Detail Transaksi`, `Leaderboard`) untuk periode harian, mingguan, atau bulanan. | `/rekap`, `/rekap mingguan`, `/rekap bulanan` |
 | `/pending` | Menampilkan daftar seluruh order yang masih aktif beserta status state machine-nya. | `/pending` |
 | `/resume` | Menghapus status `auto-pause` pada nomor chat agar bot kembali merespons otomatis. | `/resume 6281234567890` atau `/resume 081234567890` |
 
@@ -211,7 +212,7 @@ Kirim perintah berikut ke chat nomor Anda sendiri (**Note to Self** / **Self-Cha
 
 Proyek dilengkapi suite End-to-End Smoke Test terpusat di [`tests/smoke_test.go`](tests/smoke_test.go) yang menggunakan **in-memory SQLite (`:memory:`)** serta mock `WhatsAppSender` dan `GeminiClient`, sehingga aman dijalankan kapan saja tanpa mengubah database runtime atau mengirim pesan WhatsApp sungguhan.
 
-- Jalankan End-to-End Smoke Test (11 skenario lengkap):
+- Jalankan End-to-End Smoke Test (13 skenario lengkap):
   ```powershell
   $env:CGO_ENABLED="1"
   go test -v ./tests/...

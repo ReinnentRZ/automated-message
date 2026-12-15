@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"aeris-bot/internal/config"
 	"aeris-bot/internal/database"
@@ -90,17 +91,28 @@ func main() {
 	}
 	log.Println("WhatsApp client connected.")
 
-	// 5. Start 30-second Failover & Dynamic Ranking background worker.
+	// 5. Start background workers (Failover & Scheduled 00:00 Sales Recap).
 	failoverWorker := worker.NewFailoverWorker(
 		repo,
 		router,
 		cfg.FailoverPollInterval,
 		cfg.StockCheckTimeout,
 	)
+	recapWorker := worker.NewRecapWorker(
+		repo,
+		waClient,
+		cfg.StoreName,
+		30*time.Second,
+	)
 	workerDone := make(chan struct{})
+	recapDone := make(chan struct{})
 	go func() {
 		defer close(workerDone)
 		failoverWorker.Start(ctx)
+	}()
+	go func() {
+		defer close(recapDone)
+		recapWorker.Start(ctx)
 	}()
 
 	// 6. Wait for termination signal and shut down gracefully.
@@ -109,6 +121,7 @@ func main() {
 
 	router.Stop()
 	<-workerDone
+	<-recapDone
 	waClient.Disconnect()
 
 	log.Printf("%s WhatsApp Bot stopped cleanly.", cfg.StoreName)

@@ -16,6 +16,7 @@ import (
 	"aeris-bot/internal/config"
 	"aeris-bot/internal/database"
 	"aeris-bot/internal/gemini"
+	"aeris-bot/internal/report"
 
 	"go.mau.fi/whatsmeow/proto/waE2E"
 	"go.mau.fi/whatsmeow/types"
@@ -26,7 +27,9 @@ import (
 type WhatsAppSender interface {
 	SendText(ctx context.Context, to types.JID, text string) (types.MessageID, error)
 	SendImage(ctx context.Context, to types.JID, imagePath, caption string) (types.MessageID, error)
+	SendDocument(ctx context.Context, to types.JID, fileName string, data []byte, mimeType, caption string) (types.MessageID, error)
 	SendSelfText(ctx context.Context, text string) error
+	SendSelfDocument(ctx context.Context, fileName string, data []byte, mimeType, caption string) error
 	DownloadImage(ctx context.Context, img *waE2E.ImageMessage) ([]byte, string, error)
 	DownloadDocument(ctx context.Context, doc *waE2E.DocumentMessage) ([]byte, error)
 	GetJoinedGroups(ctx context.Context) ([]*types.GroupInfo, error)
@@ -454,7 +457,7 @@ func (r *Router) handleOwnerCommand(ctx context.Context, evt *events.Message, re
 	case "/tambahgrup":
 		r.cmdUpsertSupplierGroup(ctx, argStr, reply)
 	case "/rekap":
-		r.cmdDailyRecap(ctx, reply)
+		r.cmdSalesRecap(ctx, argStr, reply)
 	case "/pending":
 		r.cmdPendingOrders(ctx, reply)
 	case "/resume":
@@ -484,8 +487,8 @@ func (r *Router) buildAdminMenuText() string {
 		"8. `/tambahgrup [GroupJID] | [NamaGrup] | [Prioritas]`\n" +
 		"   Daftarkan grup supplier baru.\n" +
 		"   Contoh: `/tambahgrup 120363000000@g.us | Supplier Utama | 1`\n\n" +
-		"9. `/rekap`\n" +
-		"   Ringkasan order, omzet & estimasi profit hari ini.\n\n" +
+		"9. `/rekap [harian|mingguan|bulanan]`\n" +
+		"   Ringkasan order, omzet, profit, leaderboard & file Excel `.xlsx` (default: harian).\n\n" +
 		"10. `/pending`\n" +
 		"    Daftar order yang masih berjalan beserta statusnya.\n\n" +
 		"11. `/resume [NomorHP]`\n" +
@@ -726,34 +729,56 @@ func (r *Router) cmdUpsertSupplierGroup(ctx context.Context, argStr string, repl
 	reply(fmt.Sprintf("✅ Grup supplier terdaftar:\nNama: *%s*\nJID: `%s`\nPrioritas: %d", parts[1], groupJID, priority))
 }
 
-func (r *Router) cmdDailyRecap(ctx context.Context, reply func(string)) {
-	recap, err := r.repo.GetDailyRecap(ctx, time.Now())
-	if err != nil {
-		reply(fmt.Sprintf("❌ Gagal mengambil rekap harian: %v", err))
+func (r *Router) cmdSalesRecap(ctx context.Context, argStr string, reply func(string)) {
+	var kind report.PeriodKind
+	switch strings.ToLower(strings.TrimSpace(argStr)) {
+	case "", "harian", "hari":
+		kind = report.PeriodDaily
+	case "mingguan", "minggu":
+		kind = report.PeriodWeekly
+	case "bulanan", "bulan":
+		kind = report.PeriodMonthly
+	default:
+		reply("❌ Periode rekap tidak dikenali.\nGunakan: `/rekap`, `/rekap harian`, `/rekap mingguan`, atau `/rekap bulanan`")
 		return
 	}
-	msg := fmt.Sprintf(
-		"📊 *REKAP %s (%s)*\n\n"+
-			"📦 Total Pesanan : %d order\n"+
-			"✅ Selesai       : %d order\n"+
-			"⏳ Pending       : %d order\n"+
-			"🚫 Kosong        : %d order\n"+
-			"❌ Batal         : %d order\n\n"+
-			"💰 Total Omzet   : %s\n"+
-			"🧾 Total Modal   : %s\n"+
-			"📈 Estimasi Profit : %s",
-		strings.ToUpper(r.storeName()),
-		recap.Date,
-		recap.TotalOrdersCount,
-		recap.CompletedCount,
-		recap.PendingCount,
-		recap.OutOfStockCount,
-		recap.CancelledCount,
-		FormatRupiah(recap.TotalRevenue),
-		FormatRupiah(recap.TotalCost),
-		FormatRupiah(recap.TotalProfit),
-	)
-	reply(msg)
+
+	window := report.WindowForCurrent(kind, time.Now())
+	recap, err := r.repo.GetRecapByRange(ctx, window.Start, window.End)
+	if err != nil {
+		reply(fmt.Sprintf("❌ Gagal mengambil rekap %s: %v", strings.ToLower(window.Title), err))
+		return
+	}
+	orders, err := r.repo.ListOrdersByRange(ctx, window.Start, window.End)
+	if err != nil {
+		reply(fmt.Sprintf("❌ Gagal mengambil detail transaksi: %v", err))
+		return
+	}
+	leaderboards, err := r.repo.GetCustomerLeaderboards(ctx, window.Start, window.End, 10)
+	if err != nil {
+		reply(fmt.Sprintf("❌ Gagal mengambil leaderboard pelanggan: %v", err))
+		return
+	}
+
+	in := report.SalesReportInput{
+		StoreName:    r.storeName(),
+		Period:       window,
+		Recap:        recap,
+		Orders:       orders,
+		Leaderboards: leaderboards,
+	}
+	caption := report.FormatRecapCaption(in)
+	xlsxBytes, err := report.BuildSalesWorkbook(in)
+	if err != nil {
+		log.Printf("[Admin] BuildSalesWorkbook error: %v", err)
+		reply(caption)
+		return
+	}
+
+	if err := r.wa.SendSelfDocument(ctx, window.FileName, xlsxBytes, report.XLSXMimeType, caption); err != nil {
+		log.Printf("[Admin] SendSelfDocument failed (falling back to text): %v", err)
+		reply(caption)
+	}
 }
 
 func (r *Router) cmdPendingOrders(ctx context.Context, reply func(string)) {

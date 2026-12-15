@@ -108,6 +108,21 @@ type DailyRecap struct {
 	TotalProfit      int64
 }
 
+// CustomerRankEntry summarizes a repeat customer's completed orders within a report period.
+type CustomerRankEntry struct {
+	CustomerJID   string
+	CustomerPhone string
+	OrderCount    int
+	TotalSpend    int64
+	LastOrderAt   time.Time
+}
+
+// CustomerLeaderboards holds dual rankings (most frequent buyers and highest spenders).
+type CustomerLeaderboards struct {
+	ByFrequency []CustomerRankEntry
+	BySpend     []CustomerRankEntry
+}
+
 type Repository struct {
 	db           *sql.DB
 	botSentCache sync.Map // messageID -> time.Time (5-minute fast in-memory TTL cache)
@@ -656,6 +671,157 @@ func (r *Repository) GetDailyRecap(ctx context.Context, day time.Time) (*DailyRe
 	}
 	recap.TotalProfit = recap.TotalRevenue - recap.TotalCost
 	return recap, nil
+}
+
+const sqliteUTCFormat = "2006-01-02 15:04:05"
+
+func parseSQLiteTimestamp(raw string) time.Time {
+	raw = strings.TrimSpace(raw)
+	for _, layout := range []string{
+		sqliteUTCFormat,
+		time.RFC3339Nano,
+		time.RFC3339,
+		"2006-01-02 15:04:05-07:00",
+		"2006-01-02T15:04:05Z",
+	} {
+		if t, err := time.Parse(layout, raw); err == nil {
+			return t
+		}
+	}
+	return time.Time{}
+}
+
+// GetRecapByRange aggregates order counts and COMPLETED-only revenue/cost/profit in [start, end).
+func (r *Repository) GetRecapByRange(ctx context.Context, start, end time.Time) (*DailyRecap, error) {
+	recap := &DailyRecap{
+		Date: fmt.Sprintf("%s s/d %s", start.Format("2006-01-02"), end.Add(-time.Second).Format("2006-01-02")),
+	}
+	startUTC := start.UTC().Format(sqliteUTCFormat)
+	endUTC := end.UTC().Format(sqliteUTCFormat)
+
+	row := r.db.QueryRowContext(ctx, `
+		SELECT
+			COUNT(1),
+			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status NOT IN ('COMPLETED', 'OUT_OF_STOCK', 'CANCELLED') THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'OUT_OF_STOCK' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'CANCELLED' THEN 1 ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN sell_price ELSE 0 END), 0),
+			COALESCE(SUM(CASE WHEN status = 'COMPLETED' THEN cost_price ELSE 0 END), 0)
+		FROM orders
+		WHERE created_at >= ? AND created_at < ?
+	`, startUTC, endUTC)
+
+	if err := row.Scan(
+		&recap.TotalOrdersCount,
+		&recap.CompletedCount,
+		&recap.PendingCount,
+		&recap.OutOfStockCount,
+		&recap.CancelledCount,
+		&recap.TotalRevenue,
+		&recap.TotalCost,
+	); err != nil {
+		return nil, err
+	}
+	recap.TotalProfit = recap.TotalRevenue - recap.TotalCost
+	return recap, nil
+}
+
+// ListOrdersByRange returns all orders created in [start, end) ordered chronologically.
+func (r *Repository) ListOrdersByRange(ctx context.Context, start, end time.Time) ([]Order, error) {
+	startUTC := start.UTC().Format(sqliteUTCFormat)
+	endUTC := end.UTC().Format(sqliteUTCFormat)
+
+	rows, err := r.db.QueryContext(ctx, orderSelectBase+`
+		WHERE created_at >= ? AND created_at < ?
+		ORDER BY created_at ASC, id ASC
+	`, startUTC, endUTC)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanOrders(rows)
+}
+
+// GetCustomerLeaderboards returns dual Top-N rankings (by completed order count and by total spend)
+// for COMPLETED orders within [start, end).
+func (r *Repository) GetCustomerLeaderboards(ctx context.Context, start, end time.Time, limit int) (*CustomerLeaderboards, error) {
+	if limit <= 0 {
+		limit = 10
+	}
+	startUTC := start.UTC().Format(sqliteUTCFormat)
+	endUTC := end.UTC().Format(sqliteUTCFormat)
+
+	queryEntries := func(orderBy string) ([]CustomerRankEntry, error) {
+		rows, err := r.db.QueryContext(ctx, `
+			SELECT
+				customer_jid,
+				COALESCE(MAX(NULLIF(TRIM(customer_phone), '')), ''),
+				COUNT(1) AS order_count,
+				COALESCE(SUM(sell_price), 0) AS total_spend,
+				MAX(created_at) AS last_order_at
+			FROM orders
+			WHERE status = 'COMPLETED'
+			  AND created_at >= ? AND created_at < ?
+			GROUP BY customer_jid
+			ORDER BY `+orderBy+`
+			LIMIT ?
+		`, startUTC, endUTC, limit)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+
+		var out []CustomerRankEntry
+		for rows.Next() {
+			var e CustomerRankEntry
+			var lastRaw string
+			if err := rows.Scan(&e.CustomerJID, &e.CustomerPhone, &e.OrderCount, &e.TotalSpend, &lastRaw); err != nil {
+				return nil, err
+			}
+			e.LastOrderAt = parseSQLiteTimestamp(lastRaw)
+			out = append(out, e)
+		}
+		return out, rows.Err()
+	}
+
+	byFreq, err := queryEntries("order_count DESC, total_spend DESC, last_order_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	bySpend, err := queryEntries("total_spend DESC, order_count DESC, last_order_at DESC")
+	if err != nil {
+		return nil, err
+	}
+	return &CustomerLeaderboards{
+		ByFrequency: byFreq,
+		BySpend:     bySpend,
+	}, nil
+}
+
+// GetBotSetting reads a persistent key-value setting from bot_settings.
+func (r *Repository) GetBotSetting(ctx context.Context, key string) (string, bool, error) {
+	var val string
+	err := r.db.QueryRowContext(ctx, `SELECT value FROM bot_settings WHERE key = ?`, key).Scan(&val)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return val, true, nil
+}
+
+// SetBotSetting inserts or updates a persistent key-value setting in bot_settings.
+func (r *Repository) SetBotSetting(ctx context.Context, key, value string) error {
+	_, err := r.db.ExecContext(ctx, `
+		INSERT INTO bot_settings (key, value, updated_at)
+		VALUES (?, ?, CURRENT_TIMESTAMP)
+		ON CONFLICT(key) DO UPDATE SET
+			value = excluded.value,
+			updated_at = CURRENT_TIMESTAMP
+	`, key, value)
+	return err
 }
 
 const orderSelectBase = `

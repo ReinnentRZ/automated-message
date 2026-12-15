@@ -135,3 +135,93 @@ func TestOpenMigrateSeedAndDynamicRanking(t *testing.T) {
 		t.Fatalf("expected MSG-001 to be tracked as bot-sent")
 	}
 }
+
+func TestRangeRecapOrdersLeaderboardAndSettings(t *testing.T) {
+	ctx := context.Background()
+	db, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open memory db: %v", err)
+	}
+	defer db.Close()
+
+	repo := NewRepository(db)
+
+	// 1. Test bot_settings get/set/upsert.
+	if _, ok, err := repo.GetBotSetting(ctx, "last_daily_recap"); err != nil || ok {
+		t.Fatalf("expected missing key, got ok=%v err=%v", ok, err)
+	}
+	if err := repo.SetBotSetting(ctx, "last_daily_recap", "2026-12-14"); err != nil {
+		t.Fatalf("SetBotSetting insert: %v", err)
+	}
+	if err := repo.SetBotSetting(ctx, "last_daily_recap", "2026-12-15"); err != nil {
+		t.Fatalf("SetBotSetting upsert: %v", err)
+	}
+	val, ok, err := repo.GetBotSetting(ctx, "last_daily_recap")
+	if err != nil || !ok || val != "2026-12-15" {
+		t.Fatalf("expected 2026-12-15, got val=%q ok=%v err=%v", val, ok, err)
+	}
+
+	// 2. Seed orders across time boundaries (UTC timestamps in SQLite).
+	loc := time.FixedZone("WIB", 7*3600)
+	dayStart := time.Date(2026, 12, 15, 0, 0, 0, 0, loc)
+	dayEnd := dayStart.AddDate(0, 0, 1)
+
+	insertOrder := func(code, jid, phone, app string, sell, cost int64, status string, createdAt time.Time) {
+		t.Helper()
+		_, err := db.ExecContext(ctx, `
+			INSERT INTO orders (
+				order_code, customer_jid, app_name, customer_phone, duration, account_type,
+				sell_price, cost_price, status, created_at, updated_at
+			) VALUES (?, ?, ?, ?, '1 Bulan', 'Member', ?, ?, ?, ?, ?)
+		`, code, jid, app, phone, sell, cost, status,
+			createdAt.UTC().Format("2006-01-02 15:04:05"),
+			createdAt.UTC().Format("2006-01-02 15:04:05"))
+		if err != nil {
+			t.Fatalf("insert order %s: %v", code, err)
+		}
+	}
+
+	// Outside window (previous day 23:30 WIB).
+	insertOrder("ORD-OLD", "628111@s.whatsapp.net", "08111", "Canva", 99000, 50000, StatusCompleted, dayStart.Add(-30*time.Minute))
+
+	// Inside window:
+	// Cust A: 3 completed orders @ 10k (cost 4k) => freq #1 (3 orders, 30k total).
+	insertOrder("ORD-A1", "628100@s.whatsapp.net", "08100", "Canva", 10000, 4000, StatusCompleted, dayStart.Add(1*time.Hour))
+	insertOrder("ORD-A2", "628100@s.whatsapp.net", "08100", "Canva", 10000, 4000, StatusCompleted, dayStart.Add(2*time.Hour))
+	insertOrder("ORD-A3", "628100@s.whatsapp.net", "08100", "Canva", 10000, 4000, StatusCompleted, dayStart.Add(3*time.Hour))
+	// Cust B: 1 completed order @ 100k (cost 60k) => spend #1 (1 order, 100k total).
+	insertOrder("ORD-B1", "628200@s.whatsapp.net", "", "Netflix", 100000, 60000, StatusCompleted, dayStart.Add(4*time.Hour))
+	// Non-completed orders in window (must NOT affect revenue/cost/profit or leaderboard).
+	insertOrder("ORD-C1", "628300@s.whatsapp.net", "08300", "Vidio", 50000, 20000, StatusCancelled, dayStart.Add(5*time.Hour))
+	insertOrder("ORD-C2", "628300@s.whatsapp.net", "08300", "Vidio", 40000, 15000, StatusCheckingStock, dayStart.Add(6*time.Hour))
+
+	recap, err := repo.GetRecapByRange(ctx, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("GetRecapByRange: %v", err)
+	}
+	if recap.TotalOrdersCount != 6 || recap.CompletedCount != 4 || recap.CancelledCount != 1 || recap.PendingCount != 1 {
+		t.Fatalf("unexpected recap counts: %+v", recap)
+	}
+	if recap.TotalRevenue != 130000 || recap.TotalCost != 72000 || recap.TotalProfit != 58000 {
+		t.Fatalf("unexpected recap money: %+v", recap)
+	}
+
+	orders, err := repo.ListOrdersByRange(ctx, dayStart, dayEnd)
+	if err != nil {
+		t.Fatalf("ListOrdersByRange: %v", err)
+	}
+	if len(orders) != 6 || orders[0].OrderCode != "ORD-A1" || orders[5].OrderCode != "ORD-C2" {
+		t.Fatalf("unexpected ListOrdersByRange len=%d", len(orders))
+	}
+
+	lb, err := repo.GetCustomerLeaderboards(ctx, dayStart, dayEnd, 10)
+	if err != nil {
+		t.Fatalf("GetCustomerLeaderboards: %v", err)
+	}
+	if len(lb.ByFrequency) != 2 || lb.ByFrequency[0].CustomerJID != "628100@s.whatsapp.net" || lb.ByFrequency[0].OrderCount != 3 {
+		t.Fatalf("unexpected ByFrequency: %+v", lb.ByFrequency)
+	}
+	if len(lb.BySpend) != 2 || lb.BySpend[0].CustomerJID != "628200@s.whatsapp.net" || lb.BySpend[0].TotalSpend != 100000 {
+		t.Fatalf("unexpected BySpend: %+v", lb.BySpend)
+	}
+}
