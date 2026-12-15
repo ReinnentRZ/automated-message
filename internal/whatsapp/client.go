@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"aeris-bot/internal/config"
 	"aeris-bot/internal/database"
@@ -22,12 +23,13 @@ import (
 	"google.golang.org/protobuf/proto"
 )
 
-// Client wraps whatsmeow.Client with typing simulation, bot-sent message tracking,
-// and media upload/download helpers.
+// Client wraps whatsmeow.Client with natural typing/pacing simulation,
+// bot-sent message tracking, and media upload/download helpers.
 type Client struct {
-	raw  *whatsmeow.Client
-	repo *database.Repository
-	cfg  *config.Config
+	raw   *whatsmeow.Client
+	repo  *database.Repository
+	cfg   *config.Config
+	pacer *SendPacer
 }
 
 // NewClient initializes the SQLite session store and creates a whatsmeow client.
@@ -55,9 +57,10 @@ func NewClient(ctx context.Context, cfg *config.Config, repo *database.Repositor
 	rawClient := whatsmeow.NewClient(deviceStore, clientLog)
 
 	return &Client{
-		raw:  rawClient,
-		repo: repo,
-		cfg:  cfg,
+		raw:   rawClient,
+		repo:  repo,
+		cfg:   cfg,
+		pacer: NewSendPacer(cfg.TypingDelay),
 	}, nil
 }
 
@@ -142,21 +145,19 @@ func (c *Client) OwnLID() (types.JID, bool) {
 	return c.raw.Store.LID.ToNonAD(), true
 }
 
-// simulateTyping broadcasts ChatPresenceComposing for cfg.TypingDelay (default 2s)
+// simulateTyping waits a randomized pre-typing read pause, then broadcasts
+// ChatPresenceComposing for a length-proportional duration with random jitter
 // before pausing, mimicking natural human responsiveness.
-func (c *Client) simulateTyping(ctx context.Context, to types.JID) {
-	if c.cfg.TypingDelay <= 0 {
+func (c *Client) simulateTyping(ctx context.Context, to types.JID, text string, isMedia bool) {
+	if c.cfg.TypingDelay <= 0 || c.pacer == nil {
 		return
 	}
-	_ = c.raw.SendChatPresence(ctx, to, types.ChatPresenceComposing, types.ChatPresenceMediaText)
-
-	timer := time.NewTimer(c.cfg.TypingDelay)
-	defer timer.Stop()
-	select {
-	case <-ctx.Done():
-	case <-timer.C:
+	if err := sleepContext(ctx, c.pacer.ReadPause()); err != nil {
+		return
 	}
 
+	_ = c.raw.SendChatPresence(ctx, to, types.ChatPresenceComposing, types.ChatPresenceMediaText)
+	_ = sleepContext(ctx, c.pacer.TypingDuration(utf8.RuneCountInString(text), isMedia))
 	_ = c.raw.SendChatPresence(ctx, to, types.ChatPresencePaused, types.ChatPresenceMediaText)
 }
 
@@ -185,10 +186,20 @@ func (c *Client) sendMessageWithPreRegister(ctx context.Context, to types.JID, p
 	return msgID, nil
 }
 
-// SendText simulates typing, pre-records the message ID to prevent Auto-Pause false triggers,
-// and sends a plain text WhatsApp message.
+// SendText enforces per-chat burst spacing, simulates natural typing, acquires
+// a global pacing slot, pre-records the message ID to prevent Auto-Pause false
+// triggers, and sends a plain text WhatsApp message.
 func (c *Client) SendText(ctx context.Context, to types.JID, text string) (types.MessageID, error) {
-	c.simulateTyping(ctx, to)
+	chatKey := to.ToNonAD().String()
+	if err := c.pacer.WaitPerChatGap(ctx, chatKey); err != nil {
+		return "", fmt.Errorf("per-chat pacing for %s: %w", to.String(), err)
+	}
+
+	c.simulateTyping(ctx, to, text, false)
+
+	if err := c.pacer.WaitGlobalSlot(ctx); err != nil {
+		return "", fmt.Errorf("global pacing for %s: %w", to.String(), err)
+	}
 
 	id, err := c.sendMessageWithPreRegister(ctx, to, &waE2E.Message{
 		Conversation: proto.String(text),
@@ -196,10 +207,12 @@ func (c *Client) SendText(ctx context.Context, to types.JID, text string) (types
 	if err != nil {
 		return "", fmt.Errorf("send text to %s: %w", to.String(), err)
 	}
+	c.pacer.RecordChatSend(chatKey)
 	return id, nil
 }
 
-// SendImage uploads a local image file and sends it with a caption after typing simulation.
+// SendImage uploads a local image file and sends it with a caption after per-chat
+// spacing, natural media/typing simulation, and global pacing.
 func (c *Client) SendImage(ctx context.Context, to types.JID, imagePath, caption string) (types.MessageID, error) {
 	data, err := os.ReadFile(imagePath)
 	if err != nil {
@@ -211,7 +224,12 @@ func (c *Client) SendImage(ctx context.Context, to types.JID, imagePath, caption
 		mimeType = "image/jpeg"
 	}
 
-	c.simulateTyping(ctx, to)
+	chatKey := to.ToNonAD().String()
+	if err := c.pacer.WaitPerChatGap(ctx, chatKey); err != nil {
+		return "", fmt.Errorf("per-chat pacing for %s: %w", to.String(), err)
+	}
+
+	c.simulateTyping(ctx, to, caption, true)
 
 	uploaded, err := c.raw.Upload(ctx, data, whatsmeow.MediaImage)
 	if err != nil {
@@ -229,21 +247,35 @@ func (c *Client) SendImage(ctx context.Context, to types.JID, imagePath, caption
 		FileLength:    proto.Uint64(uint64(len(data))),
 	}
 
+	if err := c.pacer.WaitGlobalSlot(ctx); err != nil {
+		return "", fmt.Errorf("global pacing for %s: %w", to.String(), err)
+	}
+
 	id, err := c.sendMessageWithPreRegister(ctx, to, &waE2E.Message{ImageMessage: imgMsg})
 	if err != nil {
 		return "", fmt.Errorf("send image to %s: %w", to.String(), err)
 	}
+	c.pacer.RecordChatSend(chatKey)
 	return id, nil
 }
 
-// SendSelfText sends an operational notification or command response to the owner's Self-Chat.
+// SendSelfText sends an operational notification or command response to the owner's
+// Self-Chat, bypassing read/typing/per-chat delays while still respecting global pacing.
 func (c *Client) SendSelfText(ctx context.Context, text string) error {
 	ownJID, ok := c.OwnJID()
 	if !ok {
 		return fmt.Errorf("whatsapp client not logged in")
 	}
-	_, err := c.SendText(ctx, ownJID, text)
-	return err
+	if err := c.pacer.WaitGlobalSlot(ctx); err != nil {
+		return fmt.Errorf("global pacing for self-chat: %w", err)
+	}
+	_, err := c.sendMessageWithPreRegister(ctx, ownJID, &waE2E.Message{
+		Conversation: proto.String(text),
+	})
+	if err != nil {
+		return fmt.Errorf("send self text: %w", err)
+	}
+	return nil
 }
 
 // DownloadImage downloads and decrypts an incoming WhatsApp ImageMessage.

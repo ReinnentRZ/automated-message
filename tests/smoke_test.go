@@ -1323,4 +1323,54 @@ func TestSmokeAllFeatures(t *testing.T) {
 			t.Fatalf("expected imported ChatGPT Plus product, got %+v err=%v", gpt, err)
 		}
 	})
+
+	t.Run("12_NaturalJitterAndGlobalPacing", func(t *testing.T) {
+		pacer := whatsapp.NewSendPacer(2 * time.Second)
+
+		readPause := pacer.ReadPause()
+		if readPause < 1*time.Second || readPause > 2500*time.Millisecond {
+			t.Fatalf("expected read pause in [1.0s, 2.5s], got %v", readPause)
+		}
+
+		shortTyping := pacer.TypingDuration(5, false)
+		if shortTyping < 1750*time.Millisecond || shortTyping > 3250*time.Millisecond {
+			t.Fatalf("expected short typing in [1.75s, 3.25s], got %v", shortTyping)
+		}
+
+		mediaTyping := pacer.TypingDuration(5, true)
+		if mediaTyping < 3750*time.Millisecond || mediaTyping > 6750*time.Millisecond {
+			t.Fatalf("expected media typing in [3.75s, 6.75s], got %v", mediaTyping)
+		}
+
+		// Concurrent global pacing slots must be serialized at least 500ms apart.
+		ctx := context.Background()
+		var wg sync.WaitGroup
+		slotTimes := make([]time.Time, 2)
+		for i := 0; i < 2; i++ {
+			idx := i
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				if err := pacer.WaitGlobalSlot(ctx); err != nil {
+					t.Errorf("WaitGlobalSlot[%d] failed: %v", idx, err)
+					return
+				}
+				slotTimes[idx] = time.Now()
+			}()
+		}
+		wg.Wait()
+		gap := slotTimes[1].Sub(slotTimes[0])
+		if gap < 0 {
+			gap = -gap
+		}
+		if gap < 480*time.Millisecond {
+			t.Fatalf("expected global pacing gap >= 500ms, got %v", gap)
+		}
+
+		// TYPING_DELAY_SECONDS=0 disables read pause and typing delays.
+		disabled := whatsapp.NewSendPacer(0)
+		if disabled.ReadPause() != 0 || disabled.TypingDuration(50, true) != 0 {
+			t.Fatalf("expected disabled pacer to return zero delays")
+		}
+	})
 }
