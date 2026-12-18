@@ -1462,4 +1462,40 @@ func TestSmokeAllFeatures(t *testing.T) {
 			t.Fatalf("unexpected /rekap bulanan doc: kind=%s file=%q", monthRec.Kind, monthRec.FileName)
 		}
 	})
+
+	t.Run("14_GeminiErrorFallbackAndQRISAntiHallucination", func(t *testing.T) {
+		h := newSmokeHarness(t, 50*time.Millisecond)
+		custJID := types.NewJID("628555000999", types.DefaultUserServer)
+
+		// 1. Simulate Gemini 503 error on form submission -> customer receives polite fallback,
+		//    and the failed form is NOT recorded into chat memory.
+		h.ai.onParseCustomer = func(rawText, _, _ string) (*gemini.CustomerMessageResult, error) {
+			return nil, fmt.Errorf("gemini GenerateContent: Error 503, Status: UNAVAILABLE")
+		}
+		beforeErr := h.wa.count()
+		h.router.HandleEvent(makeTextMsg("ERR-503", custJID, custJID, false, false, "aplikasi : Canva Prem\ndurasi : 1 Hari"))
+		waitUntil(t, 2*time.Second, "503 fallback reply", func() bool {
+			return len(h.wa.sentSince(beforeErr)) == 1
+		})
+		if !strings.Contains(h.wa.sentSince(beforeErr)[0].Text, "sedikit sibuk") {
+			t.Fatalf("expected polite fallback reply on 503, got: %s", h.wa.sentSince(beforeErr)[0].Text)
+		}
+
+		// 2. Simulate Gemini hallucinating "QRIS akan kami kirimkan" when NO active order exists.
+		h.ai.onParseCustomer = func(rawText, _, _ string) (*gemini.CustomerMessageResult, error) {
+			return &gemini.CustomerMessageResult{
+				Intent:    "QUESTION",
+				ReplyText: "Mohon ditunggu kak, QRIS akan kami kirimkan sebentar lagi ya!",
+			}, nil
+		}
+		beforeGuard := h.wa.count()
+		h.router.HandleEvent(makeTextMsg("HALLU-QRIS", custJID, custJID, false, false, "mana kak qris nya?"))
+		waitUntil(t, 2*time.Second, "QRIS anti-hallucination reply", func() bool {
+			return len(h.wa.sentSince(beforeGuard)) == 1
+		})
+		guarded := h.wa.sentSince(beforeGuard)[0].Text
+		if strings.Contains(guarded, "sebentar lagi") || !strings.Contains(guarded, "belum ada pesanan aktif") {
+			t.Fatalf("expected QRIS hallucination to be blocked, got: %s", guarded)
+		}
+	})
 }

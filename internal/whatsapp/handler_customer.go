@@ -32,18 +32,20 @@ func (r *Router) handleCustomerMessage(ctx context.Context, evt *events.Message,
 
 	custKey := chatJID.String()
 
-	// 2) Record incoming customer message into short-term memory (100 msgs, 6h TTL).
-	AppendMessage(custKey, "Pelanggan", text)
-
-	// 3) Load conversation history and active product catalog, then call Gemini parser.
+	// 2) Load conversation history and active product catalog, then call Gemini parser.
+	// Record the incoming message into memory only after parsing succeeds so failed/503
+	// attempts do not leave phantom form submissions in chatHistory.
 	chatHistory := GetFormattedHistory(custKey)
 	productCatalog := r.formatProductCatalogForAI(ctx)
 
 	parsed, err := r.ai.ParseCustomerMessage(ctx, text, chatHistory, productCatalog)
 	if err != nil {
 		log.Printf("[Customer] ParseCustomerMessage error for %s: %v", custKey, err)
+		_, _ = r.wa.SendText(ctx, chatJID, "Maaf kak, sistem sedang sedikit sibuk sebentar. Boleh kirim ulang pesannya ya? 🍵")
 		return
 	}
+
+	AppendMessage(custKey, "Pelanggan", text)
 
 	adminRole := r.adminLabel()
 
@@ -66,6 +68,7 @@ func (r *Router) handleCustomerMessage(ctx context.Context, evt *events.Message,
 		if reply == "" {
 			reply = fmt.Sprintf("Halo kak! Ada yang bisa kami bantu terkait produk di %s? 🍓", r.storeName())
 		}
+		reply = r.guardQRISHallucination(ctx, chatJID, reply)
 		if _, err := r.wa.SendText(ctx, chatJID, reply); err != nil {
 			log.Printf("[Customer] failed to send QUESTION reply to %s: %v", custKey, err)
 		} else {
@@ -93,8 +96,9 @@ func (r *Router) handleCustomerMessage(ctx context.Context, evt *events.Message,
 
 	default:
 		if parsed.ReplyText != "" {
-			if _, err := r.wa.SendText(ctx, chatJID, parsed.ReplyText); err == nil {
-				AppendMessage(custKey, adminRole, parsed.ReplyText)
+			reply := r.guardQRISHallucination(ctx, chatJID, parsed.ReplyText)
+			if _, err := r.wa.SendText(ctx, chatJID, reply); err == nil {
+				AppendMessage(custKey, adminRole, reply)
 			}
 		}
 		return
@@ -252,6 +256,34 @@ func (r *Router) handleCustomerPaymentProof(
 
 	// Proceed to Stealth Reseller ordering in supplier admin DM.
 	r.dispatchOrderToSupplierAdmin(ctx, order)
+}
+
+// guardQRISHallucination prevents Gemini from falsely promising that QRIS is being
+// prepared/sent when no active order exists in SQLite (or when stock is still being checked).
+func (r *Router) guardQRISHallucination(ctx context.Context, chatJID types.JID, reply string) string {
+	lower := strings.ToLower(reply)
+	if !strings.Contains(lower, "qris") {
+		return reply
+	}
+	promisesSend := false
+	for _, phrase := range []string{"sedang kami", "akan kami kirim", "akan dikirim", "sebentar lagi", "kami siapkan", "segera dikirim"} {
+		if strings.Contains(lower, phrase) {
+			promisesSend = true
+			break
+		}
+	}
+	if !promisesSend {
+		return reply
+	}
+
+	activeOrder, err := r.repo.GetLatestActiveOrderByCustomer(ctx, chatJID.String())
+	if err != nil || activeOrder == nil {
+		return "Mohon maaf kak, saat ini belum ada pesanan aktif yang tercatat di sistem kami. Silakan kirim ulang formulir pemesanan yang sudah diisi agar kami bisa cek stoknya dan kirimkan QRIS ya 🍓✨"
+	}
+	if activeOrder.Status == database.StatusValidatingForm || activeOrder.Status == database.StatusCheckingStock {
+		return fmt.Sprintf("Pesanan %s (%s %s) sedang dalam proses pengecekan stok terlebih dahulu ya kak. QRIS akan otomatis kami kirimkan setelah stok terkonfirmasi tersedia 🍵✨", activeOrder.AppName, activeOrder.Duration, activeOrder.AccountType)
+	}
+	return reply
 }
 
 func (r *Router) dispatchOrderToSupplierAdmin(ctx context.Context, order *database.Order) {

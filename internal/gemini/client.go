@@ -3,8 +3,11 @@ package gemini
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"strings"
+	"time"
 
 	"google.golang.org/genai"
 )
@@ -79,7 +82,12 @@ func (c *Client) generateStructuredJSON(
 		},
 	}
 
-	resp, err := c.sdk.Models.GenerateContent(ctx, c.model, contents, cfg)
+	var resp *genai.GenerateContentResponse
+	err := callWithRetry(ctx, 2, 1200*time.Millisecond, func() error {
+		var callErr error
+		resp, callErr = c.sdk.Models.GenerateContent(ctx, c.model, contents, cfg)
+		return callErr
+	})
 	if err != nil {
 		return fmt.Errorf("gemini GenerateContent (%s): %w", c.model, err)
 	}
@@ -98,4 +106,53 @@ func (c *Client) generateStructuredJSON(
 		return fmt.Errorf("unmarshal gemini json (%s): %w", raw, err)
 	}
 	return nil
+}
+
+func isTransientGeminiError(err error) bool {
+	if err == nil || errors.Is(err, context.Canceled) {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	for _, needle := range []string{
+		"503",
+		"429",
+		"unavailable",
+		"resource_exhausted",
+		"high demand",
+		"temporarily",
+		"timeout",
+		"deadline exceeded",
+	} {
+		if strings.Contains(msg, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func callWithRetry(ctx context.Context, maxRetries int, baseDelay time.Duration, fn func() error) error {
+	var err error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		err = fn()
+		if err == nil {
+			return nil
+		}
+		if attempt == maxRetries || !isTransientGeminiError(err) {
+			return err
+		}
+		wait := baseDelay * time.Duration(attempt+1)
+		log.Printf("[Gemini] transient error (attempt %d/%d), retrying in %v: %v", attempt+1, maxRetries+1, wait, err)
+
+		timer := time.NewTimer(wait)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return ctx.Err()
+		case <-timer.C:
+		}
+	}
+	return err
 }

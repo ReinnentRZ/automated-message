@@ -64,6 +64,7 @@ VALIDATING_FORM
 ### 7. Keamanan & Anti-Fraud (`Security Hardening`)
 - **Anti-Replay Bukti Pembayaran (`payment_receipt_hashes`)**: Setiap gambar bukti transfer yang tervalidasi di-hash menggunakan **SHA-256** dan diklaim secara atomik di tabel `payment_receipt_hashes`, sehingga screenshot transfer lama tidak dapat dipakai ulang (*replay attack*) pada order baru.
 - **Audit Multimodal Vision Ketat**: `VerifyPaymentReceipt` menolak tangkapan layar yang buram, terpotong, hasil suntingan, masih berstatus pending/gagal, atau nominalnya tidak persis sama dengan `sell_price`.
+- **Auto-Retry Gemini & Anti-Halusinasi QRIS**: Panggilan Gemini API otomatis melakukan *retry* hingga 2x pada error sementara (`503 UNAVAILABLE` / `429 RESOURCE_EXHAUSTED`), membalas dengan pesan ramah bila tetap gagal tanpa mencemari memori chat, serta memblokir balasan AI yang menjanjikan pengiriman QRIS apabila belum ada order aktif di SQLite.
 - **Anti-Prompt Injection & Isolasi Harga DB**: `SellPrice` dan `CostPrice` pada order & nota QRIS **mutlak** diambil dari SQLite (`products`), tidak pernah dari input form pelanggan maupun tebakan AI; *system prompt* menolak instruksi injeksi pelanggan.
 - **Otorisasi Ketat & Privasi Log**: Perintah admin (`/menu`, `/tambahproduk`, `/rekap`, dll.) hanya diproses jika `IsFromMe == true` di Self-Chat pemilik toko; pesan grup supplier hanya diterima dari admin grup terverifikasi (`GetGroupInfo`); dan nomor HP/JID pada log terminal disamarkan via `MaskJID`.
 - **Fail-Fast Config & Git Hygiene**: Startup otomatis gagal aman jika `GEMINI_API_KEY` kosong atau `assets/qris.jpg` belum tersedia, serta `.gitignore` memblokir `.env`, `data/`, `*.db*`, dan binary hasil build.
@@ -212,7 +213,7 @@ Kirim perintah berikut ke chat nomor Anda sendiri (**Note to Self** / **Self-Cha
 
 Proyek dilengkapi suite End-to-End Smoke Test terpusat di [`tests/smoke_test.go`](tests/smoke_test.go) yang menggunakan **in-memory SQLite (`:memory:`)** serta mock `WhatsAppSender` dan `GeminiClient`, sehingga aman dijalankan kapan saja tanpa mengubah database runtime atau mengirim pesan WhatsApp sungguhan.
 
-- Jalankan End-to-End Smoke Test (13 skenario lengkap):
+- Jalankan End-to-End Smoke Test (14 skenario lengkap):
   ```powershell
   $env:CGO_ENABLED="1"
   go test -v ./tests/...
